@@ -1,0 +1,312 @@
+# main_full_unet_improved.py
+# Upgraded training loop: more epochs, hybrid BCE+Dice loss, LR scheduler (no verbose),
+# gradient clipping, best-model saving, early stopping patience, and per-epoch Dice metric.
+
+import os
+import random
+import numpy as np
+from PIL import Image
+import torch
+from torch import nn, optim
+from torch.utils.data import Dataset, DataLoader
+from torchvision import transforms
+import matplotlib.pyplot as plt
+import time
+
+# ---------------- CONFIG ----------------
+IMAGES_DIR = r"c:\Users\ulogo\Desktop\prc code\ISIC2018\images"
+MASKS_DIR  = r"c:\Users\ulogo\Desktop\prc code\ISIC2018\masks"
+RESULTS_DIR = r"c:\Users\ulogo\Desktop\prc code\results"
+os.makedirs(RESULTS_DIR, exist_ok=True)
+
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+
+IMG_SIZE = 128
+BATCH_SIZE = 4            # reduce if memory is tight
+NUM_EPOCHS = 50           # increased epochs
+LR = 1e-3
+GRAD_CLIP = 1.0
+PATIENCE = 8              # early stopping patience on no improvement
+TARGET_LOSS = 0.01        # early stop target (may be unrealistic on CPU/small data)
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print("✅ Using device:", device)
+
+# ---------------- Dataset ----------------
+class ISICDataset(Dataset):
+    def __init__(self, images_dir, masks_dir, transform=None):
+        self.images_dir = images_dir
+        self.masks_dir = masks_dir
+        self.transform = transform
+
+        self.image_files = sorted([f for f in os.listdir(images_dir)
+                                   if f.lower().endswith(('.jpg', '.png'))])
+        mask_files = set(os.listdir(masks_dir))
+
+        self.pairs = []
+        for img in self.image_files:
+            base = os.path.splitext(img)[0]
+            candidates = [f"{base}_segmentation.png", f"{base}_mask.png", f"{base}_overlay.png", f"{base}.png"]
+            found = None
+            for c in candidates:
+                if c in mask_files:
+                    found = c
+                    break
+            if found:
+                self.pairs.append((img, found))
+            else:
+                # skip images without masks
+                pass
+
+        if len(self.pairs) == 0:
+            raise RuntimeError("No valid image-mask pairs found. Please check dataset folders.")
+
+    def __len__(self):
+        return len(self.pairs)
+
+    def __getitem__(self, idx):
+        img_name, mask_name = self.pairs[idx]
+        img_path = os.path.join(self.images_dir, img_name)
+        mask_path = os.path.join(self.masks_dir, mask_name)
+
+        img = Image.open(img_path).convert("RGB").resize((IMG_SIZE, IMG_SIZE))
+        mask = Image.open(mask_path).convert("L").resize((IMG_SIZE, IMG_SIZE))
+
+        # basic transforms + normalization (0-1)
+        if self.transform:
+            img_t = self.transform(img)
+        else:
+            img_t = transforms.ToTensor()(img)
+
+        mask_t = transforms.ToTensor()(mask)
+        mask_t = (mask_t > 0.5).float()
+
+        return img_t, mask_t
+
+# ---------------- Model ----------------
+class UNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        def C(in_c, out_c):
+            return nn.Sequential(
+                nn.Conv2d(in_c, out_c, kernel_size=3, padding=1),
+                nn.BatchNorm2d(out_c),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(out_c, out_c, kernel_size=3, padding=1),
+                nn.BatchNorm2d(out_c),
+                nn.ReLU(inplace=True)
+            )
+        self.enc1 = C(3,32)
+        self.pool = nn.MaxPool2d(2)
+        self.enc2 = C(32,64)
+        self.enc3 = C(64,128)
+
+        self.up2 = nn.ConvTranspose2d(128,64,2,stride=2)
+        self.dec2 = C(128,64)
+        self.up1 = nn.ConvTranspose2d(64,32,2,stride=2)
+        self.dec1 = C(64,32)
+
+        self.outc = nn.Conv2d(32,1,1)
+
+    def forward(self,x):
+        e1 = self.enc1(x)            # 128
+        e2 = self.enc2(self.pool(e1))# 64
+        b  = self.enc3(self.pool(e2))# 32
+        d2 = self.up2(b)
+        d2 = self.dec2(torch.cat([d2,e2],dim=1))
+        d1 = self.up1(d2)
+        d1 = self.dec1(torch.cat([d1,e1],dim=1))
+        return torch.sigmoid(self.outc(d1))
+
+# ---------------- Loss (BCE + Dice) ----------------
+def dice_coeff(pred, target, smooth=1e-6):
+    pred_flat = pred.view(pred.size(0), -1)
+    target_flat = target.view(target.size(0), -1)
+    inter = (pred_flat * target_flat).sum(1)
+    union = pred_flat.sum(1) + target_flat.sum(1)
+    dice = (2.0 * inter + smooth) / (union + smooth)
+    return dice.mean().item()
+
+def dice_loss(pred, target, smooth=1e-6):
+    return 1.0 - ((2.0 * (pred * target).sum(dim=(2,3)) + smooth) /
+                  (pred.sum(dim=(2,3)) + target.sum(dim=(2,3)) + smooth)).mean()
+
+class BCEDiceLoss(nn.Module):
+    def __init__(self, weight_bce=0.5):
+        super().__init__()
+        self.bce = nn.BCELoss()
+        self.w = weight_bce
+    def forward(self, pred, target):
+        b = self.bce(pred, target)
+        d = dice_loss(pred, target)
+        return self.w * b + (1.0 - self.w) * d
+
+# ---------------- Training util ----------------
+def train_model():
+    transform = transforms.Compose([
+        transforms.ToTensor(),
+        # NOTE: keep normalization simple; if you change, update inference
+    ])
+    dataset = ISICDataset(IMAGES_DIR, MASKS_DIR, transform=transform)
+    loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=0)
+
+    model = UNet().to(device)
+    criterion = BCEDiceLoss()
+    optimizer = optim.Adam(model.parameters(), lr=LR)
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=0.5, patience=5)  # no verbose
+
+    best_loss = 1e9
+    epochs_no_improve = 0
+    best_path = os.path.join(RESULTS_DIR, "unet_best.pth")
+
+    print(f"Dataset size (valid pairs): {len(dataset)}")
+    start_time = time.time()
+    for epoch in range(1, NUM_EPOCHS+1):
+        model.train()
+        running_loss = 0.0
+        running_dice = 0.0
+        for imgs, masks in loader:
+            imgs = imgs.to(device)
+            masks = masks.to(device)
+
+            preds = model(imgs)
+            loss = criterion(preds, masks)
+
+            optimizer.zero_grad()
+            loss.backward()
+            # gradient clip
+            torch.nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
+            optimizer.step()
+
+            running_loss += loss.item() * imgs.size(0)
+            running_dice += dice_coeff(preds, masks) * imgs.size(0)
+
+        epoch_loss = running_loss / len(dataset)
+        epoch_dice = running_dice / len(dataset)
+
+        scheduler.step(epoch_loss)  # adjust LR on plateau
+
+        print(f"Epoch {epoch:03d}/{NUM_EPOCHS}  loss: {epoch_loss:.4f}  dice: {epoch_dice:.4f}  lr: {optimizer.param_groups[0]['lr']:.6f}")
+
+        # saving best
+        if epoch_loss + 1e-8 < best_loss:
+            best_loss = epoch_loss
+            epochs_no_improve = 0
+            torch.save(model.state_dict(), best_path)
+            print(f"  ↳ Saved best model (loss {best_loss:.4f})")
+        else:
+            epochs_no_improve += 1
+
+        # early stopping checks
+        if epoch_loss < TARGET_LOSS:
+            print("Early stopping: target loss reached.")
+            break
+        if epochs_no_improve >= PATIENCE:
+            print(f"Early stopping: no improvement for {PATIENCE} epochs.")
+            break
+
+    elapsed = time.time() - start_time
+    print(f"Training done in {elapsed/60:.2f} minutes. Best loss: {best_loss:.4f}")
+    # load best weights
+    model.load_state_dict(torch.load(best_path, map_location=device))
+    return model, dataset
+
+# ---------------- Inference: save masks for all images + sample display ----------------
+def infer_and_save_all(model, dataset, show_sample=True):
+    model.eval()
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    saved = 0
+    with torch.no_grad():
+        for idx in range(len(dataset)):
+            img_t, mask_t = dataset[idx]                 # img_t: tensor CxHxW ; mask_t: 1xHxW
+            name = dataset.pairs[idx][0]
+            pred = model(img_t.unsqueeze(0).to(device))
+            pred_np = (pred.squeeze().cpu().numpy() > 0.5).astype('uint8') * 255
+
+            # load original resized image (for overlay)
+            orig = np.array(Image.open(os.path.join(IMAGES_DIR, name)).convert("RGB").resize((IMG_SIZE, IMG_SIZE)))
+
+            # Create overlay: red where mask is predicted
+            overlay = orig.copy()
+            overlay[pred_np==255] = [255, 0, 0]  # red pixels
+            blended = (0.6*orig + 0.4*overlay).astype(np.uint8)
+
+            # save both predicted mask and blended
+            mask_path = os.path.join(RESULTS_DIR, f"{os.path.splitext(name)[0]}_pred_mask.png")
+            blend_path = os.path.join(RESULTS_DIR, f"{os.path.splitext(name)[0]}_overlay.png")
+            Image.fromarray(pred_np).save(mask_path)
+            Image.fromarray(blended).save(blend_path)
+            saved += 1
+
+    print(f"Saved {saved} predicted masks/overlays to: {RESULTS_DIR}")
+
+    # show a sample
+    if show_sample and len(dataset) > 0:
+        sidx = random.randint(0, len(dataset)-1)
+        img_t, mask_t = dataset[sidx]
+        name = dataset.pairs[sidx][0]
+        with torch.no_grad():
+            pred = model(img_t.unsqueeze(0).to(device))
+        pred_np = (pred.squeeze().cpu().numpy() > 0.5).astype('uint8')
+
+        orig = np.array(Image.open(os.path.join(IMAGES_DIR, name)).convert("RGB").resize((IMG_SIZE, IMG_SIZE)))
+        gt_np = (mask_t.squeeze().numpy() > 0.5).astype('uint8')
+
+        fig, ax = plt.subplots(1,3, figsize=(12,4))
+        ax[0].imshow(orig); ax[0].set_title("Original")
+        ax[1].imshow(gt_np, cmap='gray'); ax[1].set_title("Ground-truth")
+        ax[2].imshow(pred_np, cmap='gray'); ax[2].set_title("Predicted")
+        for a in ax: a.axis('off')
+        plt.tight_layout()
+        plt.show()
+
+# ---------------- Main ----------------
+if __name__ == "__main__":
+    model, dataset = train_model()
+    infer_and_save_all(model, dataset, show_sample=True)
+import os
+from datetime import datetime
+
+# At the start of your script (top level)
+RESULTS_DIR = r"c:\Users\ulogo\Desktop\results"
+os.makedirs(RESULTS_DIR, exist_ok=True)
+LOG_PATH = os.path.join(RESULTS_DIR, "training_log.txt")
+
+# Inside train_model(), after training loop completes:
+with open(LOG_PATH, "w") as f:
+    f.write("U-Net Training Summary\n")
+    f.write(f"Generated on: {datetime.now()}\n")
+    f.write("="*60 + "\n\n")
+    for e, (l, d) in enumerate(zip(loss_history, dice_history), 1):
+        f.write(f"Epoch {e:03d}:  Loss={l:.4f},  Dice={d:.4f}\n")
+    f.write("\nBest Loss: {:.4f}\n".format(best_loss))
+    f.write("Best Dice: {:.4f}\n".format(best_dice))
+    f.write(f"Model saved at: {best_path}\n")
+
+print(f"✅ Training log saved at: {LOG_PATH}")
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
+
+txt_path = r"c:\Users\ulogo\Desktop\results\training_log.txt"
+pdf_path = r"c:\Users\ulogo\Desktop\results\training_report.pdf"
+
+# Create a PDF
+c = canvas.Canvas(pdf_path, pagesize=A4)
+width, height = A4
+
+with open(txt_path, "r") as f:
+    lines = f.readlines()
+
+x, y = 50, height - 50
+for line in lines:
+    c.drawString(x, y, line.strip())
+    y -= 15
+    if y < 50:  # New page if full
+        c.showPage()
+        y = height - 50
+
+c.save()
+print(f"✅ PDF created successfully: {pdf_path}")
